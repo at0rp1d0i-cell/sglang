@@ -1,3 +1,4 @@
+import bisect
 import functools
 import logging
 import math
@@ -139,6 +140,8 @@ from sglang.srt.models.glm_ocr import (
     GlmOcrVisionPatchMerger,
 )
 from sglang.srt.multimodal.mm_utils import (
+    concat_or_single,
+    materialize_multimodal_features,
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
 )
@@ -2024,26 +2027,92 @@ class Glm5NextForConditionalGeneration(nn.Module):
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
-    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+    def _materialize_pixel_values(self, features: List[torch.Tensor]) -> torch.Tensor:
+        if len(features) == 1:
+            feature = features[0]
+            if (
+                isinstance(feature, torch.Tensor)
+                and feature.device == self.visual.device
+                and feature.dtype == self.visual.dtype
+                and feature.is_contiguous()
+            ):
+                return feature
+        return materialize_multimodal_features(
+            features,
+            device=self.visual.device,
+            dtype=self.visual.dtype,
         )
-        image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
-        assert pixel_values.dim() == 2, pixel_values.dim()
+
+    def _run_dp_vision(
+        self, features: List[torch.Tensor], grid_thw_list: list
+    ) -> torch.Tensor:
+        unit_offsets = [0]
+        for grid in grid_thw_list:
+            unit_offsets.append(unit_offsets[-1] + math.prod(grid))
+        feature_offsets = [0]
+        for feature in features:
+            feature_offsets.append(feature_offsets[-1] + feature.shape[0])
+
+        def _load_local_pixel_values(indices: List[int]) -> torch.Tensor:
+            spans: List[Tuple[int, int, int]] = []
+            for idx in indices:
+                pos, end = unit_offsets[idx], unit_offsets[idx + 1]
+                k = bisect.bisect_right(feature_offsets, pos) - 1
+                while pos < end and k < len(features):
+                    f_start, f_end = feature_offsets[k], feature_offsets[k + 1]
+                    if f_end > pos:
+                        take_end = min(end, f_end)
+                        s, e = pos - f_start, take_end - f_start
+                        if spans and spans[-1][0] == k and spans[-1][2] == s:
+                            spans[-1] = (k, spans[-1][1], e)
+                        else:
+                            spans.append((k, s, e))
+                        pos = take_end
+                    k += 1
+            local_slices = [
+                (
+                    features[k]
+                    if s == 0 and e == features[k].shape[0]
+                    else features[k][s:e]
+                )
+                for k, s, e in spans
+            ]
+            if not local_slices:
+                local_slices = [features[0][:0]]
+            return self._materialize_pixel_values(local_slices)
+
+        return run_dp_sharded_mrope_vision_model(
+            self.visual,
+            None,
+            grid_thw_list,
+            rope_type="rope_3d",
+            load_local_pixel_values=_load_local_pixel_values,
+            pixel_values_device=self.visual.device,
+            pixel_values_dtype=self.visual.dtype,
+        )
+
+    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        features = [item.feature for item in items]
+        image_grid_thw = concat_or_single(
+            [item.image_grid_thw for item in items], dim=0
+        )
+        for feature in features:
+            assert feature.dim() == 2, feature.dim()
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
 
         if self.use_data_parallel:
-            return run_dp_sharded_mrope_vision_model(
-                self.visual, pixel_values, image_grid_thw.tolist(), rope_type="rope_3d"
-            )
-        image_embeds = self.visual(pixel_values, grid_thw=image_grid_thw)
-        return image_embeds
+            return self._run_dp_vision(features, image_grid_thw.tolist())
+        pixel_values = self._materialize_pixel_values(features)
+        return self.visual(pixel_values, grid_thw=image_grid_thw)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+        features = [item.feature for item in items]
+        video_grid_thw = concat_or_single(
+            [item.video_grid_thw for item in items], dim=0
         )
-        video_grid_thw = torch.concat([item.video_grid_thw for item in items], dim=0)
+        for feature in features:
+            assert feature.dim() == 2, feature.dim()
+        assert video_grid_thw.dim() == 2, video_grid_thw.dim()
 
         temp_frames_hw = []
         for t, h, w in video_grid_thw:
@@ -2051,10 +2120,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 torch.tensor([1, h.item(), w.item()]).unsqueeze(0).repeat(t, 1)
             )
             temp_frames_hw.append(repeated_row)
-        flattened_video_grid_thw = torch.cat(temp_frames_hw, dim=0)
+        flattened_video_grid_thw = concat_or_single(temp_frames_hw, dim=0)
 
-        assert pixel_values.dim() == 2, pixel_values.dim()
-        assert video_grid_thw.dim() == 2, video_grid_thw.dim()
         if items and getattr(items[0], "dp_decode_sharded", False):
             if len(items) != 1:
                 raise ValueError("DP-sharded video decode requires one video item")
@@ -2064,21 +2131,16 @@ class Glm5NextForConditionalGeneration(nn.Module):
             global_grid = [[1, height, width]] * int(dp_meta["n_units"])
             return run_dp_presharded_mrope_vision_model(
                 self.visual,
-                pixel_values,
+                self._materialize_pixel_values(features),
                 flattened_video_grid_thw.tolist(),
                 global_grid,
                 dp_meta["gpu_sample_counts"],
             )
 
         if self.use_data_parallel:
-            return run_dp_sharded_mrope_vision_model(
-                self.visual,
-                pixel_values,
-                flattened_video_grid_thw.tolist(),
-                rope_type="rope_3d",
-            )
-        video_embeds = self.visual(pixel_values, grid_thw=flattened_video_grid_thw)
-        return video_embeds
+            return self._run_dp_vision(features, flattened_video_grid_thw.tolist())
+        pixel_values = self._materialize_pixel_values(features)
+        return self.visual(pixel_values, grid_thw=flattened_video_grid_thw)
 
     def prepare_cp_inputs(self, forward_batch, **kwargs):
         """Finish multimodal embedding injection before the runner shards tokens."""
