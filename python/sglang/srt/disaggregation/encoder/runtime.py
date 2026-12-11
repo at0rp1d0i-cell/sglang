@@ -67,12 +67,18 @@ logger = logging.getLogger(__name__)
 
 
 class PendingRequest:
-    __slots__ = ("request", "future", "submit_time")
+    __slots__ = ("request", "future", "submit_time", "owner_token")
 
-    def __init__(self, request: dict, loop: asyncio.AbstractEventLoop):
+    def __init__(
+        self,
+        request: dict,
+        loop: asyncio.AbstractEventLoop,
+        owner_token: Optional[object] = None,
+    ):
         self.request = request
         self.future: asyncio.Future = loop.create_future()
         self.submit_time = time.time()
+        self.owner_token = owner_token
 
 
 # VIDEO excluded: per-video preprocess kwargs (do_sample_frames, video_metadata)
@@ -147,6 +153,15 @@ MINIMUM_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACX
 MINIMUM_WAV_SILENCE_BASE64 = "UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 
 
+@dataclass
+class _PreparedWorkItem:
+    group: List[PendingRequest]
+    modality: Modality
+    start_time: float
+    prepared: Optional[server_module.PreparedEncodeBatch] = None
+    holds_prepare_slot: bool = False
+
+
 class EncoderScheduler:
     """Aggregate concurrent /encode requests into bounded image/audio batches."""
 
@@ -164,23 +179,79 @@ class EncoderScheduler:
         self.coalesce_same_turn = bool(coalesce_same_turn)
         self.request_timeout = max(1.0, float(request_timeout))
         self.pending_queue: asyncio.Queue[PendingRequest] = asyncio.Queue()
+        self._prepared_queue: Optional[asyncio.Queue[_PreparedWorkItem]] = None
+        self._prepare_slot: Optional[asyncio.Semaphore] = None
+        self._prepare_slot_held = False
         self._worker_task: Optional[asyncio.Task] = None
+        self._execute_task: Optional[asyncio.Task] = None
+
+    def _use_async_pipeline(self) -> bool:
+        """Enable 2-stage CPU/GPU pipelining for tp_size==1 with CPU preprocessing.
+
+        TP>1 keeps single-coroutine lock ordering so ZMQ broadcasts match NCCL
+        collectives; GPU image preprocessing stays serialized to avoid
+        contending with ViT forward on the same device.
+        """
+        if self.send_sockets:
+            return False
+        preprocessor = getattr(self.encoder, "preprocessor", None)
+        if getattr(preprocessor, "use_image_processor_gpu", False):
+            return False
+        vision_config = getattr(preprocessor, "vision_config", None)
+        if isinstance(vision_config, dict):
+            image_cfg = vision_config.get("image")
+            if isinstance(image_cfg, dict):
+                image_device = image_cfg.get("device")
+                if image_device and str(image_device).lower() != "cpu":
+                    return False
+        return True
 
     def start(self) -> None:
-        if self._worker_task is None:
+        if self._worker_task is not None:
+            return
+        use_pipeline = self._use_async_pipeline()
+        if use_pipeline:
+            self._prepared_queue = asyncio.Queue(maxsize=1)
+            self._prepare_slot = asyncio.Semaphore(1)
+            self._prepare_slot_held = False
+            self._worker_task = asyncio.create_task(self._prepare_worker())
+            self._execute_task = asyncio.create_task(self._execute_worker())
+        else:
+            self._prepared_queue = None
+            self._prepare_slot = None
+            self._prepare_slot_held = False
             self._worker_task = asyncio.create_task(self._batch_worker())
-            logger.info(
-                "EncoderScheduler started with "
-                f"max_batch_size={self.max_batch_size}, "
-                f"coalesce_same_turn={self.coalesce_same_turn}"
-            )
+            self._execute_task = None
+        logger.info(
+            "EncoderScheduler started with "
+            f"max_batch_size={self.max_batch_size}, "
+            f"coalesce_same_turn={self.coalesce_same_turn}, "
+            f"async_pipeline={use_pipeline}"
+        )
 
     async def stop(self) -> None:
-        if self._worker_task is not None:
-            self._worker_task.cancel()
+        tasks = [t for t in (self._worker_task, self._execute_task) if t is not None]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
-                await self._worker_task
-            self._worker_task = None
+                await task
+        self._worker_task = None
+        self._execute_task = None
+        self._prepare_slot = None
+        self._prepare_slot_held = False
+
+        if self._prepared_queue is not None:
+            while True:
+                try:
+                    item = self._prepared_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                await self._abort_work_item(
+                    item, RuntimeError("EncoderScheduler stopped")
+                )
+            self._prepared_queue = None
+
         # Reject any requests still queued so their HTTP handlers don't hang.
         while True:
             try:
@@ -190,8 +261,14 @@ class EncoderScheduler:
             if not pending.future.done():
                 pending.future.set_exception(RuntimeError("EncoderScheduler stopped"))
 
-    async def submit(self, request: dict) -> Tuple:
-        pending = PendingRequest(request, asyncio.get_running_loop())
+    async def submit(
+        self, request: dict, *, owner_token: Optional[object] = None
+    ) -> Tuple:
+        if owner_token is None:
+            owner_token = object()
+        pending = PendingRequest(
+            request, asyncio.get_running_loop(), owner_token=owner_token
+        )
         await self.pending_queue.put(pending)
         try:
             return await asyncio.wait_for(pending.future, timeout=self.request_timeout)
@@ -200,7 +277,7 @@ class EncoderScheduler:
                 pending.future.cancel()
             req_id = request.get("req_id")
             # Free anything the abandoned batch may still stage for this rid.
-            await self.encoder.release_request(req_id)
+            await self.encoder.release_request(req_id, owner_token=owner_token)
             logger.error(
                 f"EncoderScheduler.submit timed out after {self.request_timeout}s "
                 f"for req_id={req_id}"
@@ -227,6 +304,135 @@ class EncoderScheduler:
                 break
         return batch
 
+    def _filter_valid_group(self, group: List[PendingRequest]) -> List[PendingRequest]:
+        # A request may time out while queued. Never start work that no caller
+        # can observe, or its eventual staged embedding would have no owner.
+        group = [pending for pending in group if not pending.future.done()]
+        if not group:
+            return []
+
+        # Drop structurally-bad requests before broadcasting; otherwise TP
+        # workers would join batch_encode collectives that rank-0 has already
+        # abandoned.
+        valid: List[PendingRequest] = []
+        for p in group:
+            err = validate_encode_request(p.request)
+            if err is None:
+                valid.append(p)
+                continue
+            logger.error(f"Dropping req_id={p.request.get('req_id')} from batch: {err}")
+            if not p.future.done():
+                p.future.set_exception(server_module.BadRequestError(err))
+        return valid
+
+    @staticmethod
+    def _is_all_bad_request(results: List[Tuple]) -> bool:
+        return all(
+            result[3] is not None
+            and result[4] is not None
+            and int(result[4]) == HTTPStatus.BAD_REQUEST
+            for result in results
+        )
+
+    async def _abort_work_item(self, item: _PreparedWorkItem, exc: Exception) -> None:
+        if item.prepared is not None:
+            await self.encoder.abort_prepared_batch_encode(item.prepared)
+        for p in item.group:
+            if not p.future.done():
+                p.future.set_exception(exc)
+
+    async def _acquire_prepare_slot(self) -> None:
+        assert self._prepare_slot is not None
+        if not self._prepare_slot_held:
+            await self._prepare_slot.acquire()
+            self._prepare_slot_held = True
+
+    def _release_prepare_slot(self) -> None:
+        if self._prepare_slot_held and self._prepare_slot is not None:
+            self._prepare_slot_held = False
+            self._prepare_slot.release()
+
+    async def _wait_for_req_id_reuse(self, group: List[PendingRequest]) -> None:
+        """Wait for any active or retiring ReqState with the same req_id to exit.
+
+        With 2-stage pipelining, an immediate retry of a timed-out req_id can
+        reach Stage 1 while the previous attempt is still in Stage 2 or
+        draining release_request. Waiting here prevents aliasing one ReqState.
+        """
+        req_states = getattr(self.encoder, "req_states", None)
+        if not req_states:
+            return
+        while True:
+            conflict = None
+            for p in group:
+                if p.future.done():
+                    continue
+                state = req_states.get(p.request["req_id"])
+                if state is not None and (
+                    state.active_encodes > 0 or state.release_requested
+                ):
+                    conflict = state
+                    break
+            if conflict is None:
+                return
+            async with conflict.lifecycle_condition:
+                await conflict.lifecycle_condition.wait_for(
+                    lambda s=conflict: (
+                        s.released
+                        or (
+                            req_states.get(s.req_id) is not s
+                            and not s.release_requested
+                        )
+                        or (s.active_encodes == 0 and not s.release_requested)
+                    )
+                )
+
+    async def _finish_batch_results(
+        self,
+        group: List[PendingRequest],
+        modality: Modality,
+        results: List[Tuple],
+        *,
+        retry_inline: bool,
+    ) -> None:
+        if len(results) != len(group):
+            err = RuntimeError(
+                f"batch_encode returned {len(results)} results for {len(group)} requests"
+            )
+            logger.error(str(err))
+            for p in group:
+                if not p.future.done():
+                    p.future.set_exception(err)
+            return
+
+        if len(group) > 1 and self._is_all_bad_request(results):
+            logger.warning(
+                f"Retrying failed {modality.name} batch as {len(group)} "
+                "individual requests"
+            )
+            try:
+                for pending in group:
+                    if retry_inline:
+                        await self._dispatch_group(
+                            [pending], modality, observe_queue_wait=False
+                        )
+                    else:
+                        await self._prepare_group(
+                            [pending], modality, observe_queue_wait=False
+                        )
+            except asyncio.CancelledError:
+                for pending in group:
+                    if not pending.future.done():
+                        pending.future.set_exception(
+                            RuntimeError("EncoderScheduler stopped")
+                        )
+                raise
+            return
+
+        for p, result in zip(group, results):
+            if not p.future.done():
+                p.future.set_result(result)
+
     async def _batch_worker(self) -> None:
         while True:
             batch: List[PendingRequest] = []
@@ -252,6 +458,203 @@ class EncoderScheduler:
                     if not p.future.done():
                         p.future.set_exception(e)
 
+    async def _prepare_worker(self) -> None:
+        while True:
+            remaining: List[PendingRequest] = []
+            try:
+                await self._acquire_prepare_slot()
+                batch = await self._collect_batch()
+                remaining = list(batch)
+                groups: Dict[Modality, List[PendingRequest]] = defaultdict(list)
+                for p in batch:
+                    groups[
+                        Modality.from_str(p.request.get("modality", "image"))
+                    ].append(p)
+                for modality, group in groups.items():
+                    await self._prepare_group(group, modality)
+                    for p in group:
+                        remaining.remove(p)
+            except asyncio.CancelledError:
+                for p in remaining:
+                    if not p.future.done():
+                        p.future.set_exception(RuntimeError("EncoderScheduler stopped"))
+                raise
+            except Exception as e:
+                logger.error(
+                    f"Error in EncoderScheduler prepare worker: {e}", exc_info=True
+                )
+                for p in remaining:
+                    if not p.future.done():
+                        p.future.set_exception(e)
+            finally:
+                self._release_prepare_slot()
+
+    async def _prepare_group(
+        self,
+        group: List[PendingRequest],
+        modality: Modality,
+        *,
+        observe_queue_wait: bool = True,
+    ) -> None:
+        assert self._prepared_queue is not None
+        group = [pending for pending in group if not pending.future.done()]
+        if not group:
+            return
+
+        await self._acquire_prepare_slot()
+
+        # Video can't fuse; enqueue onto the same FIFO queue to preserve group order.
+        if modality not in _BATCHABLE_MODALITIES:
+            work_item = _PreparedWorkItem(
+                group=group,
+                modality=modality,
+                start_time=time.time(),
+                prepared=None,
+                holds_prepare_slot=True,
+            )
+            try:
+                await self._prepared_queue.put(work_item)
+                self._prepare_slot_held = False
+            except asyncio.CancelledError:
+                await self._abort_work_item(
+                    work_item, RuntimeError("EncoderScheduler stopped")
+                )
+                raise
+            return
+
+        group = self._filter_valid_group(group)
+        if not group:
+            return
+
+        await self._wait_for_req_id_reuse(group)
+        group = [pending for pending in group if not pending.future.done()]
+        if not group:
+            return
+
+        requests = [p.request for p in group]
+        start = time.time()
+        modality_str = modality.name.lower()
+        if observe_queue_wait and server_module.encoder_metrics_collector is not None:
+            for p in group:
+                server_module.encoder_metrics_collector.observe_queue_wait(
+                    max(0.0, start - p.submit_time), modality=modality_str
+                )
+
+        try:
+            prepared = await self.encoder.prepare_batch_encode(
+                requests,
+                modality,
+                stage_bad_request_errors=len(group) <= 1,
+                owner_tokens=[p.owner_token for p in group],
+            )
+        except asyncio.CancelledError:
+            for p in group:
+                if not p.future.done():
+                    p.future.set_exception(RuntimeError("EncoderScheduler stopped"))
+            raise
+        except Exception as e:
+            logger.error(f"prepare_batch_encode raised: {e}", exc_info=True)
+            for p in group:
+                if not p.future.done():
+                    p.future.set_exception(e)
+            return
+
+        if prepared.error_results is not None:
+            await self._finish_batch_results(
+                group,
+                modality,
+                prepared.error_results,
+                retry_inline=False,
+            )
+            return
+
+        if all(p.future.done() for p in group):
+            await self.encoder.abort_prepared_batch_encode(prepared)
+            return
+
+        work_item = _PreparedWorkItem(
+            group=group,
+            modality=modality,
+            start_time=start,
+            prepared=prepared,
+            holds_prepare_slot=True,
+        )
+        try:
+            await self._prepared_queue.put(work_item)
+            self._prepare_slot_held = False
+        except asyncio.CancelledError:
+            await self._abort_work_item(
+                work_item, RuntimeError("EncoderScheduler stopped")
+            )
+            raise
+
+    async def _execute_worker(self) -> None:
+        assert self._prepared_queue is not None
+        while True:
+            item: Optional[_PreparedWorkItem] = None
+            try:
+                item = await self._prepared_queue.get()
+                if item.holds_prepare_slot and self._prepare_slot is not None:
+                    self._prepare_slot.release()
+                await self._execute_work_item(item)
+            except asyncio.CancelledError:
+                if item is not None:
+                    await self._abort_work_item(
+                        item, RuntimeError("EncoderScheduler stopped")
+                    )
+                raise
+            except Exception as e:
+                logger.error(
+                    f"Error in EncoderScheduler execute worker: {e}", exc_info=True
+                )
+                if item is not None:
+                    await self._abort_work_item(item, e)
+
+    async def _execute_work_item(self, item: _PreparedWorkItem) -> None:
+        if item.prepared is None:
+            await self._dispatch_per_request(item.group, item.modality)
+            return
+
+        if all(p.future.done() for p in item.group):
+            await self.encoder.abort_prepared_batch_encode(item.prepared)
+            item.prepared = None
+            return
+
+        try:
+            async with self.encoder.encode_dispatch_lock:
+                if all(p.future.done() for p in item.group):
+                    await self.encoder.abort_prepared_batch_encode(item.prepared)
+                    item.prepared = None
+                    return
+                logger.info(
+                    f"Dispatching batch of {len(item.group)} {item.modality.name} requests"
+                )
+                results = await self.encoder.execute_prepared_batch_encode(
+                    item.prepared,
+                    stage_bad_request_errors=len(item.group) <= 1,
+                )
+            if len(item.group) > 1:
+                logger.info(
+                    f"Batch of {len(item.group)} {item.modality.name} requests completed in "
+                    f"{(time.time() - item.start_time) * 1000:.1f}ms"
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"batch_encode raised: {e}", exc_info=True)
+            await self._abort_work_item(item, e)
+            return
+
+        # Release the finished/failed batch's EncodeContext before any inline
+        # BAD_REQUEST retry prepares single-request replacements.
+        item.prepared = None
+        await self._finish_batch_results(
+            item.group,
+            item.modality,
+            results,
+            retry_inline=True,
+        )
+
     async def _dispatch_group(
         self,
         group: List[PendingRequest],
@@ -259,8 +662,6 @@ class EncoderScheduler:
         *,
         observe_queue_wait: bool = True,
     ) -> None:
-        # A request may time out while queued. Never start work that no caller
-        # can observe, or its eventual staged embedding would have no owner.
         group = [pending for pending in group if not pending.future.done()]
         if not group:
             return
@@ -270,21 +671,9 @@ class EncoderScheduler:
             await self._dispatch_per_request(group, modality)
             return
 
-        # Drop structurally-bad requests before broadcasting; otherwise TP
-        # workers would join batch_encode collectives that rank-0 has already
-        # abandoned.
-        valid: List[PendingRequest] = []
-        for p in group:
-            err = validate_encode_request(p.request)
-            if err is None:
-                valid.append(p)
-                continue
-            logger.error(f"Dropping req_id={p.request.get('req_id')} from batch: {err}")
-            if not p.future.done():
-                p.future.set_exception(server_module.BadRequestError(err))
-        if not valid:
+        group = self._filter_valid_group(group)
+        if not group:
             return
-        group = valid
 
         requests = [p.request for p in group]
         start = time.time()
@@ -316,7 +705,12 @@ class EncoderScheduler:
                 logger.info(
                     f"Dispatching batch of {len(group)} {modality.name} requests"
                 )
-                results = await self.encoder.batch_encode(requests, modality)
+                results = await self.encoder.batch_encode(
+                    requests,
+                    modality,
+                    stage_bad_request_errors=len(group) <= 1,
+                    owner_tokens=[p.owner_token for p in group],
+                )
             if len(group) > 1:
                 logger.info(
                     f"Batch of {len(group)} {modality.name} requests completed in "
@@ -333,35 +727,12 @@ class EncoderScheduler:
                     p.future.set_exception(e)
             return
 
-        if len(results) != len(group):
-            err = RuntimeError(
-                f"batch_encode returned {len(results)} results for {len(group)} requests"
-            )
-            logger.error(str(err))
-            for p in group:
-                if not p.future.done():
-                    p.future.set_exception(err)
-            return
-
-        if len(group) > 1 and all(
-            result[3] is not None
-            and result[4] is not None
-            and int(result[4]) == HTTPStatus.BAD_REQUEST
-            for result in results
-        ):
-            logger.warning(
-                f"Retrying failed {modality.name} batch as {len(group)} "
-                "individual requests"
-            )
-            for pending in group:
-                await self._dispatch_group(
-                    [pending], modality, observe_queue_wait=False
-                )
-            return
-
-        for p, result in zip(group, results):
-            if not p.future.done():
-                p.future.set_result(result)
+        await self._finish_batch_results(
+            group,
+            modality,
+            results,
+            retry_inline=True,
+        )
 
     async def _dispatch_per_request(
         self,
@@ -381,16 +752,20 @@ class EncoderScheduler:
                     server_module.encoder_metrics_collector.observe_queue_wait(
                         max(0.0, start - p.submit_time), modality=modality_str
                     )
-                for sock in self.send_sockets:
-                    sock_send(sock, wrap_as_pickle(req))
-                result = await self.encoder.encode(
-                    mm_items=req["mm_items"],
-                    modality=modality,
-                    req_id=req["req_id"],
-                    num_parts=req["num_parts"],
-                    part_idx=req["part_idx"],
-                    hashes=req.get("hashes"),
-                )
+                async with self.encoder.encode_dispatch_lock:
+                    if p.future.done():
+                        continue
+                    for sock in self.send_sockets:
+                        sock_send(sock, wrap_as_pickle(req))
+                    result = await self.encoder.encode(
+                        mm_items=req["mm_items"],
+                        modality=modality,
+                        req_id=req["req_id"],
+                        num_parts=req["num_parts"],
+                        part_idx=req["part_idx"],
+                        hashes=req.get("hashes"),
+                        owner_token=p.owner_token,
+                    )
                 if not p.future.done():
                     p.future.set_result(result)
             except Exception as e:
@@ -423,6 +798,7 @@ class EncoderRuntime:
         # Preserve the existing lifecycle: Uvicorn stops the Scheduler, while
         # daemon TP followers exit with their parent process.
         await self.scheduler.stop()
+        self.encoder.close()
 
 
 class DPDispatcher:
@@ -1215,16 +1591,25 @@ async def _release_failed_request(
     req_id: str,
     *,
     preserve_metadata: bool = False,
+    owner_token: Optional[object] = None,
 ) -> None:
     """Release request resources without hiding the original request error."""
     try:
-        await enc.release_request(req_id, preserve_metadata=preserve_metadata)
+        await enc.release_request(
+            req_id,
+            preserve_metadata=preserve_metadata,
+            owner_token=owner_token,
+        )
     except Exception:
         logger.exception("Failed to release encoder resources for req_id=%s", req_id)
 
 
 async def _run_dispatched_encode(
-    enc: MMEncoder, request: dict, modality: Modality
+    enc: MMEncoder,
+    request: dict,
+    modality: Modality,
+    *,
+    owner_token: Optional[object] = None,
 ) -> Tuple:
     """Finish TP encode collectives before propagating caller cancellation."""
     encode_task = asyncio.create_task(
@@ -1235,6 +1620,7 @@ async def _run_dispatched_encode(
             num_parts=request["num_parts"],
             part_idx=request["part_idx"],
             hashes=request.get("hashes"),
+            owner_token=owner_token,
         )
     )
     return await await_task_completion_on_cancel(
@@ -1258,6 +1644,7 @@ async def execute_encode_pipeline(
     if err := validate_encode_request(request):
         raise server_module.BadRequestError(err)
     req_id = request["req_id"]
+    owner_token = object()
     time_stats_json = request.pop("time_stats_json", None)
     time_stats = EncoderReqTimeStats()
     if time_stats_json:
@@ -1277,7 +1664,7 @@ async def execute_encode_pipeline(
     time_stats.set_mm_encode_start_time()
     try:
         if sched is not None and modality in _BATCHABLE_MODALITIES:
-            result = await sched.submit(request)
+            result = await sched.submit(request, owner_token=owner_token)
         elif send_sockets is not None:
             # Non-batched requests still own their collective dispatch order
             # directly; batched requests take this lock in _dispatch_group.
@@ -1286,21 +1673,37 @@ async def execute_encode_pipeline(
             async with enc.encode_dispatch_lock:
                 for socket in send_sockets:
                     sock_send(socket, wrap_as_pickle(request))
-                result = await _run_dispatched_encode(enc, request, modality)
+                result = await _run_dispatched_encode(
+                    enc, request, modality, owner_token=owner_token
+                )
         else:
-            result = await enc.encode(
-                mm_items=request["mm_items"],
-                modality=modality,
-                req_id=request["req_id"],
-                num_parts=request["num_parts"],
-                part_idx=request["part_idx"],
-                hashes=request.get("hashes"),
-            )
+            dispatch_lock = getattr(enc, "encode_dispatch_lock", None)
+            if dispatch_lock is not None:
+                async with dispatch_lock:
+                    result = await enc.encode(
+                        mm_items=request["mm_items"],
+                        modality=modality,
+                        req_id=request["req_id"],
+                        num_parts=request["num_parts"],
+                        part_idx=request["part_idx"],
+                        hashes=request.get("hashes"),
+                        owner_token=owner_token,
+                    )
+            else:
+                result = await enc.encode(
+                    mm_items=request["mm_items"],
+                    modality=modality,
+                    req_id=request["req_id"],
+                    num_parts=request["num_parts"],
+                    part_idx=request["part_idx"],
+                    hashes=request.get("hashes"),
+                    owner_token=owner_token,
+                )
     except asyncio.CancelledError:
         error_msg = "encoder request cancelled"
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
         try:
-            await asyncio.shield(enc.release_request(req_id))
+            await asyncio.shield(enc.release_request(req_id, owner_token=owner_token))
         except Exception:
             logger.exception("Failed to release cancelled encoder request %s", req_id)
         _record_pipeline_result(modality, "error")
@@ -1308,23 +1711,29 @@ async def execute_encode_pipeline(
     except asyncio.TimeoutError:
         error_msg = "encoder batch timed out"
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
-        error_published = await _publish_pipeline_error(req_id, error_msg)
-        await _release_failed_request(
-            enc,
-            req_id,
-            preserve_metadata=backend == "mooncake" and error_published,
-        )
+        owns_state = getattr(enc, "owns_request_state", None)
+        if owns_state is None or owns_state(req_id, owner_token):
+            error_published = await _publish_pipeline_error(req_id, error_msg)
+            await _release_failed_request(
+                enc,
+                req_id,
+                preserve_metadata=backend == "mooncake" and error_published,
+                owner_token=owner_token,
+            )
         _record_pipeline_result(modality, "error")
         raise
     except Exception as e:
         error_msg = str(e)
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
-        error_published = await _publish_pipeline_error(req_id, error_msg)
-        await _release_failed_request(
-            enc,
-            req_id,
-            preserve_metadata=backend == "mooncake" and error_published,
-        )
+        owns_state = getattr(enc, "owns_request_state", None)
+        if owns_state is None or owns_state(req_id, owner_token):
+            error_published = await _publish_pipeline_error(req_id, error_msg)
+            await _release_failed_request(
+                enc,
+                req_id,
+                preserve_metadata=backend == "mooncake" and error_published,
+                owner_token=owner_token,
+            )
         _record_pipeline_result(modality, "error")
         raise
 
@@ -1337,6 +1746,7 @@ async def execute_encode_pipeline(
                 enc,
                 req_id,
                 preserve_metadata=error_published,
+                owner_token=owner_token,
             )
         else:
             try:
@@ -1429,16 +1839,19 @@ async def _dp_worker_handle_profile(
     enc: MMEncoder, dp_rank: int, dp_type: str, request: dict
 ) -> dict:
     prefix = f"dp_rank={dp_rank}: "
-    if dp_type == "start_profile":
-        req = request.get("profile_req") or ProfileReq()
-        req.req_type = ProfileReqType.START_PROFILE
-        ok, msg = enc.profiler.start(req)
-        detail = (
-            f"started profiling, output_dir={enc.profiler.output_dir}" if ok else msg
-        )
-    else:  # stop_profile
-        ok, msg = enc.profiler.stop()
-        detail = "stopped profiling" if ok else msg
+    async with enc.encode_dispatch_lock:
+        if dp_type == "start_profile":
+            req = request.get("profile_req") or ProfileReq()
+            req.req_type = ProfileReqType.START_PROFILE
+            ok, msg = await enc.start_profile(req)
+            detail = (
+                f"started profiling, output_dir={enc.profiler.output_dir}"
+                if ok
+                else msg
+            )
+        else:  # stop_profile
+            ok, msg = await enc.stop_profile()
+            detail = "stopped profiling" if ok else msg
     return {"ok": ok, "msg": prefix + detail}
 
 
@@ -1704,11 +2117,13 @@ async def run_dp_worker(
         release_listener_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await release_listener_task
+        await sched.stop()
         for task in inflight:
             task.cancel()
         for task in release_tasks:
             task.cancel()
         await asyncio.gather(*inflight, *release_tasks, return_exceptions=True)
+        enc.close()
         ctx.destroy(linger=0)
 
 

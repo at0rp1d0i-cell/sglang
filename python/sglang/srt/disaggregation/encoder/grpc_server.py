@@ -320,3 +320,5 @@ async def serve_grpc_encoder(server_args: ServerArgs):
         logger.info("Shutting down gRPC encoder server...")
         health_servicer.set_not_serving()
         await server.stop(grace=5)
+    finally:
+        encoder.close()

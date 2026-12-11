@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import contextlib
 import pickle
 import threading
 import unittest
@@ -22,12 +23,15 @@ from sglang.srt.disaggregation.encoder.receiver import EmbeddingData
 from sglang.srt.disaggregation.encoder.runtime import (
     _DP_RELEASE_AFTER_ENCODE,
     DPDispatcher,
+    EncoderScheduler,
     _retire_abandoned_encode,
     validate_encode_request,
 )
 from sglang.srt.disaggregation.encoder.server import (
+    BadRequestError,
     EncodeContext,
     EncoderMetaRegistry,
+    InternalError,
     MMEncoder,
     MMError,
     meta_registry,
@@ -637,6 +641,471 @@ class TestMooncakeRegistration(CustomTestCase):
             self.engine.deregister(1234)
 
         self.assertIs(ctx.exception.__cause__, backend_error)
+
+
+class TestEncoderAsyncPipeline(CustomTestCase):
+    @staticmethod
+    def _req(req_id: str) -> dict:
+        return {
+            "req_id": req_id,
+            "modality": "image",
+            "mm_items": ["img"],
+            "num_parts": 1,
+            "part_idx": 0,
+        }
+
+    @staticmethod
+    def _prep_res(reqs):
+        n = len(reqs)
+        feats = torch.cat(
+            [torch.full((8, 2), -1.0 if r["req_id"] == "bad" else 1.0) for r in reqs]
+        )
+        grids = torch.tensor([[1, 2, 4]] * n)
+        return EncoderPreprocessResult(
+            {"pixel_values": feats, "image_grid_thw": grids}, grids, [2] * n
+        ), [1] * n
+
+    @classmethod
+    @contextlib.asynccontextmanager
+    async def _env(
+        cls,
+        process_fn,
+        forward_fn,
+        *,
+        sockets=(),
+        max_bs=1,
+        coalesce=False,
+        gpu_preproc=False,
+        vision_config=None,
+        device="cpu",
+        gpu_id=0,
+        on_release=None,
+        sent_mm=None,
+    ):
+        enc = MMEncoder.__new__(MMEncoder)
+        enc.rank, enc.device, enc.gpu_id, enc.model_type = 0, device, gpu_id, "qwen3_vl"
+        enc.transfer_backend = "mooncake"
+        enc.cache_namespace = "sha256:" + "12" * 32
+        enc.use_mooncake = enc.mm_global_cache_enabled = False
+        enc._embedding_dims, enc._embedding_dtype, enc._element_size = (
+            {Modality.IMAGE: 2, Modality.VIDEO: 2},
+            torch.float32,
+            4,
+        )
+        enc.req_states, enc.abandoned_req_ids, enc.encode_dispatch_lock = (
+            {},
+            set(),
+            asyncio.Lock(),
+        )
+        enc.profiler = SimpleNamespace(step=lambda: None, profiler=None)
+
+        async def _send(state, _dest):
+            mm_data = await enc._wait_for_embedding(state)
+            if sent_mm is not None:
+                sent_mm.append(mm_data)
+
+        enc.delivery = SimpleNamespace(
+            send=_send, release=AsyncMock(side_effect=on_release)
+        )
+        enc.model = SimpleNamespace(
+            get_image_feature=forward_fn, get_video_feature=forward_fn
+        )
+        preproc = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        preproc.model_type = enc.model_type
+        preproc.use_image_processor_gpu = gpu_preproc
+        preproc.vision_config = vision_config or {}
+        preproc.process_batch_mm_items = process_fn
+        preproc._supported_modalities = frozenset({Modality.IMAGE, Modality.VIDEO})
+        enc.preprocessor = preproc
+        sched = EncoderScheduler(
+            enc,
+            send_sockets=list(sockets),
+            max_batch_size=max_bs,
+            coalesce_same_turn=coalesce,
+        )
+        with (
+            patch.object(
+                encoder_server,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=SimpleNamespace(world_size=1)),
+            ),
+            patch.object(
+                encoder_server,
+                "get_mm",
+                return_value=SimpleNamespace(enable_prefix_mm_cache=False),
+            ),
+            patch.object(
+                encoder_server,
+                "meta_registry",
+                EncoderMetaRegistry(wait_timeout=5, sweep_timeout=60),
+            ),
+        ):
+            sched.start()
+            try:
+                yield enc, sched
+            finally:
+                await sched.stop()
+                enc.close()
+
+    @staticmethod
+    async def _wait_prepared(sched: EncoderScheduler) -> None:
+        async def _poll():
+            while sched._prepared_queue.qsize() < 1:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(_poll(), timeout=2)
+
+    def test_async_pipeline_overlaps_cpu_prepare_with_gpu_forward(self):
+        async def run():
+            loop, main_tid = asyncio.get_running_loop(), threading.get_ident()
+            gpu1_started, prep2_done = asyncio.Event(), asyncio.Event()
+            release_gpu1 = threading.Event()
+            gpu_tids, prepped = [], []
+
+            async def process_fn(reqs, _mod):
+                prepped.extend(r["req_id"] for r in reqs)
+                if reqs[0]["req_id"] == "r2":
+                    prep2_done.set()
+                return self._prep_res(reqs)
+
+            def forward_fn(_items):
+                gpu_tids.append(threading.get_ident())
+                if len(gpu_tids) == 1:
+                    loop.call_soon_threadsafe(gpu1_started.set)
+                    self.assertTrue(release_gpu1.wait(timeout=5))
+                return torch.ones((2, 2), dtype=torch.float32)
+
+            try:
+                async with self._env(process_fn, forward_fn) as (enc, sched):
+                    t1 = asyncio.create_task(sched.submit(self._req("r1")))
+                    await asyncio.wait_for(gpu1_started.wait(), timeout=2)
+                    probe_done = asyncio.Event()
+                    loop.call_soon(probe_done.set)
+                    await asyncio.wait_for(probe_done.wait(), timeout=1)
+                    t2 = asyncio.create_task(sched.submit(self._req("r2")))
+                    await asyncio.wait_for(prep2_done.wait(), timeout=2)
+                    await self._wait_prepared(sched)
+                    # _prepare_slot=1 keeps at most 2 active batches (r3 stays queued).
+                    t3 = asyncio.create_task(sched.submit(self._req("r3")))
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    self.assertEqual(prepped, ["r1", "r2"])
+                    self.assertFalse(t1.done())
+                    release_gpu1.set()
+                    self.assertEqual(
+                        await asyncio.wait_for(asyncio.gather(t1, t2, t3), timeout=2),
+                        [(16, 2, 2, None, None)] * 3,
+                    )
+                    self.assertTrue(all(tid != main_tid for tid in gpu_tids))
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    enc._get_gpu_executor()
+            finally:
+                release_gpu1.set()
+
+        asyncio.run(run())
+
+    def test_async_pipeline_gating_falls_back_to_serial(self):
+        async def run():
+            cases = (
+                ("tp>1", [object()], False, None),
+                ("gpu_preproc", [], True, None),
+                ("vision_cfg_cuda", [], False, {"image": {"device": "cuda"}}),
+            )
+            for label, sockets, gpu_preproc, vcfg in cases:
+                with self.subTest(label=label):
+                    async with self._env(
+                        AsyncMock(),
+                        Mock(),
+                        sockets=sockets,
+                        gpu_preproc=gpu_preproc,
+                        vision_config=vcfg,
+                    ) as (enc, sched):
+                        self.assertFalse(sched._use_async_pipeline())
+                        self.assertIsNone(sched._execute_task)
+                        self.assertIsNone(sched._prepared_queue)
+                        if sockets:
+                            enc.tp_size = 2
+                            tid = await enc._run_on_gpu_thread(threading.get_ident)
+                            self.assertEqual(tid, threading.get_ident())
+
+        asyncio.run(run())
+
+    def test_prepared_batch_cleanup_on_timeout_and_stop(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            gpu_started, r2_released = asyncio.Event(), asyncio.Event()
+            release_gpu = threading.Event()
+            forward_calls = 0
+
+            def forward_fn(_items):
+                nonlocal forward_calls
+                forward_calls += 1
+                loop.call_soon_threadsafe(gpu_started.set)
+                self.assertTrue(release_gpu.wait(timeout=5))
+                return torch.ones((2, 2), dtype=torch.float32)
+
+            async def on_release(state):
+                if state.req_id == "r2":
+                    r2_released.set()
+
+            try:
+                async with self._env(
+                    lambda r, _: asyncio.sleep(0, self._prep_res(r)),
+                    forward_fn,
+                    on_release=on_release,
+                ) as (enc, sched):
+                    t1 = asyncio.create_task(sched.submit(self._req("r1")))
+                    await asyncio.wait_for(gpu_started.wait(), timeout=2)
+                    t2 = asyncio.create_task(sched.submit(self._req("r2")))
+                    await self._wait_prepared(sched)
+                    state2 = enc.req_states["r2"]
+                    early_send = asyncio.create_task(
+                        enc.send_to_destination(state2, None)
+                    )
+                    await asyncio.sleep(0)
+                    self.assertEqual(state2.active_sends, 1)
+                    t2.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t2
+                    await enc.release_request("r2")
+                    # Timed-out r1 keeps Mooncake error metadata after Stage 2 exits.
+                    t1.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t1
+                    await encoder_server.meta_registry.publish(
+                        "r1", 0, 0, 0, error="encoder batch timed out"
+                    )
+                    await enc.release_request("r1", preserve_metadata=True)
+                    release_gpu.set()
+                    with self.assertRaises(InternalError):
+                        await asyncio.wait_for(early_send, timeout=2)
+                    await asyncio.wait_for(r2_released.wait(), timeout=2)
+                    self.assertEqual((forward_calls, state2.active_encodes), (1, 0))
+                    self.assertNotIn("r2", enc.req_states)
+                    self.assertEqual(
+                        encoder_server.meta_registry._rid_to_meta.get("r1"),
+                        {"error": "encoder batch timed out"},
+                    )
+
+                    gpu_started.clear()
+                    release_gpu.clear()
+                    t3 = asyncio.create_task(sched.submit(self._req("r3")))
+                    await asyncio.wait_for(gpu_started.wait(), timeout=2)
+                    t4 = asyncio.create_task(sched.submit(self._req("r4")))
+                    await self._wait_prepared(sched)
+                    state4 = enc.req_states["r4"]
+                    await sched.stop()
+                    for task in (t3, t4):
+                        with self.assertRaisesRegex(RuntimeError, "stopped"):
+                            await asyncio.wait_for(task, timeout=2)
+                    self.assertEqual((state4.active_encodes, enc.req_states), (0, {}))
+            finally:
+                release_gpu.set()
+
+        asyncio.run(run())
+
+    def test_batch_bad_request_retries_individually_and_binds_gpu_device(self):
+        async def run():
+            main_tid = threading.get_ident()
+            for stage in ("prepare", "execute"):
+                with self.subTest(stage=stage):
+                    loop = asyncio.get_running_loop()
+                    bound, sent_mm, max_batch = [], [], 0
+                    exec_entered = asyncio.Event()
+                    release_exec = threading.Event()
+
+                    async def process_fn(reqs, _mod, st=stage):
+                        nonlocal max_batch
+                        max_batch = max(max_batch, len(reqs))
+                        if st == "prepare" and any(r["req_id"] == "bad" for r in reqs):
+                            raise ValueError("corrupt")
+                        return self._prep_res(reqs)
+
+                    def forward_fn(items, st=stage):
+                        feat = items[0].feature
+                        if st == "execute" and bool((feat < 0).any()):
+                            if feat.shape[0] > 8:
+                                loop.call_soon_threadsafe(exec_entered.set)
+                                self.assertTrue(release_exec.wait(timeout=5))
+                            raise BadRequestError("bad feature")
+                        return torch.ones((2 * (feat.shape[0] // 8), 2))
+
+                    with patch.object(
+                        encoder_server.current_platform,
+                        "set_device",
+                        side_effect=lambda d: bound.append((threading.get_ident(), d)),
+                    ):
+                        async with self._env(
+                            process_fn,
+                            forward_fn,
+                            max_bs=2,
+                            coalesce=True,
+                            device="cuda",
+                            gpu_id=3,
+                            sent_mm=sent_mm,
+                        ) as (enc, sched):
+                            meta_wait = asyncio.create_task(
+                                encoder_server.meta_registry.wait("good")
+                            )
+                            await asyncio.sleep(0)
+                            encoder_server.rid_to_receive_endpoint["good"] = {
+                                "tcp://127.0.0.1:1"
+                            }
+                            try:
+                                t_good = asyncio.create_task(
+                                    sched.submit(self._req("good"))
+                                )
+                                t_bad = asyncio.create_task(
+                                    sched.submit(self._req("bad"))
+                                )
+                                early_send = None
+                                if stage == "execute":
+                                    await asyncio.wait_for(
+                                        exec_entered.wait(), timeout=2
+                                    )
+                                    early_send = asyncio.create_task(
+                                        enc.send_to_destination(
+                                            enc.req_states["good"], None
+                                        )
+                                    )
+                                    await asyncio.sleep(0)
+                                    release_exec.set()
+                                res_good, res_bad = await asyncio.wait_for(
+                                    asyncio.gather(t_good, t_bad), timeout=2
+                                )
+                                meta = await asyncio.wait_for(meta_wait, timeout=2)
+                                self.assertEqual(meta["embedding_size"], 16)
+                                self.assertIn(
+                                    "good", encoder_server.rid_to_receive_endpoint
+                                )
+                                if early_send is not None:
+                                    await asyncio.wait_for(early_send, timeout=2)
+                                    self.assertTrue(
+                                        sent_mm and sent_mm[0].embedding is not None
+                                    )
+                                self.assertEqual(
+                                    (max_batch, res_good, res_bad[4]),
+                                    (2, (16, 2, 2, None, None), 400),
+                                )
+                                self.assertTrue(
+                                    bound
+                                    and all(
+                                        tid != main_tid and d == torch.device("cuda", 3)
+                                        for tid, d in bound
+                                    )
+                                )
+                            finally:
+                                release_exec.set()
+                                encoder_server.rid_to_receive_endpoint.pop("good", None)
+
+        asyncio.run(run())
+
+    def test_dp_video_holds_lock_and_same_req_id_retry_waits_for_retire(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            gpu_started = asyncio.Event()
+            release_gpu = threading.Event()
+            prep_calls = 0
+
+            async def process_fn(reqs, mod):
+                nonlocal prep_calls
+                prep_calls += 1
+                res = self._prep_res(reqs)
+                if mod == Modality.VIDEO:
+                    res[0].mm_inputs["pixel_values_videos"] = res[0].mm_inputs.pop(
+                        "pixel_values"
+                    )
+                    res[0].mm_inputs["video_grid_thw"] = res[0].mm_inputs.pop(
+                        "image_grid_thw"
+                    )
+                return res
+
+            def forward_fn(_items):
+                loop.call_soon_threadsafe(gpu_started.set)
+                self.assertTrue(release_gpu.wait(timeout=5))
+                return torch.ones((2, 2), dtype=torch.float32)
+
+            try:
+                async with self._env(process_fn, forward_fn) as (enc, sched):
+                    vreq = {**self._req("vid1"), "modality": "video"}
+                    vtask = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(enc, sched, vreq)
+                    )
+                    await asyncio.wait_for(gpu_started.wait(), timeout=2)
+                    health = asyncio.create_task(
+                        encoder_runtime._dp_worker_health_encode(enc)
+                    )
+                    await asyncio.sleep(0)
+                    self.assertFalse(health.done())
+                    release_gpu.set()
+                    await asyncio.wait_for(vtask, timeout=2)
+                    await asyncio.wait_for(health, timeout=2)
+                    await enc.release_request("vid1")
+
+                    # Waiting duplicate req_id B timing out must not overwrite A's
+                    # metadata or release active A; idle state reuse updates owner_token.
+                    gpu_started.clear()
+                    release_gpu.clear()
+                    prep_before = prep_calls
+                    task_a = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(
+                            enc, sched, self._req("dup")
+                        )
+                    )
+                    await asyncio.wait_for(gpu_started.wait(), timeout=2)
+                    state_a = enc.req_states["dup"]
+                    orig_timeout = sched.request_timeout
+                    sched.request_timeout = 0.01
+                    try:
+                        with self.assertRaises(asyncio.TimeoutError):
+                            await encoder_runtime.execute_encode_pipeline(
+                                enc, sched, self._req("dup")
+                            )
+                    finally:
+                        sched.request_timeout = orig_timeout
+                    self.assertEqual(prep_calls, prep_before + 1)
+                    self.assertFalse(state_a.release_requested)
+                    self.assertEqual(
+                        encoder_server.meta_registry._rid_to_meta["dup"][
+                            "embedding_size"
+                        ],
+                        16,
+                    )
+                    release_gpu.set()
+                    content_a = await asyncio.wait_for(task_a, timeout=2)
+                    self.assertEqual(content_a["embedding_size"], 16)
+                    new_token = object()
+                    enc._acquire_encode_ref("dup", owner_token=new_token)
+                    self.assertIs(state_a.owner_token, new_token)
+                    await enc._release_encode_ref(state_a)
+                    await enc.release_request("dup", owner_token=new_token)
+                    self.assertTrue(state_a.released)
+
+                    # Cancelling _release_encode_states mid-wait releases send-free peers
+                    # immediately and zeroes every active_encodes.
+                    sa = enc._acquire_encode_ref("a")
+                    sb = enc._acquire_encode_ref("b")
+                    sa.release_requested = sb.release_requested = True
+                    sa.active_sends = 1
+                    rel_task = asyncio.create_task(enc._release_encode_states([sa, sb]))
+
+                    async def _wait_b_released():
+                        while "b" in enc.req_states:
+                            await asyncio.sleep(0)
+
+                    await asyncio.wait_for(_wait_b_released(), timeout=2)
+                    rel_task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await rel_task
+                    self.assertEqual((sa.active_encodes, sb.active_encodes), (0, 0))
+                    self.assertTrue(sb.released)
+                    self.assertNotIn("b", enc.req_states)
+                    sa.active_sends = 0
+                    await enc.release_request("a")
+            finally:
+                release_gpu.set()
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":
