@@ -906,6 +906,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def _resolve_pd_decode_mm_feature_support(self) -> bool:
         disagg = get_disagg()
+        spec = get_spec()
         if (
             disagg.disaggregation_mode != "decode"
             or disagg.disaggregation_transfer_backend == "fake"
@@ -914,21 +915,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or not self.model_config.is_multimodal
             or envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
             or envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0
+            or spec.speculative_algorithm not in (None, "EAGLE", "EAGLE3")
         ):
             return False
 
-        spec = get_spec()
-        try:
-            from sglang.srt.model_loader.utils import (
-                supports_pd_decode_metadata_only_mm_inputs,
-            )
+        from sglang.srt.model_loader.utils import (
+            supports_pd_decode_metadata_only_mm_inputs,
+        )
 
+        try:
             if not supports_pd_decode_metadata_only_mm_inputs(self.model_config):
                 return False
             if spec.speculative_algorithm is None:
                 return True
-            if spec.speculative_algorithm not in ("EAGLE", "EAGLE3"):
-                return False
 
             draft_config = ModelConfig.from_server_args(
                 self.server_args,
@@ -938,7 +937,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 context_length=self.model_config.context_len,
             )
             return supports_pd_decode_metadata_only_mm_inputs(draft_config)
-        except Exception:
+        except (ImportError, OSError, RuntimeError, ValueError):
+            # Fail closed on missing/invalid configs, optional deps, or unknown archs.
             logger.debug(
                 "Could not resolve PD decode multimodal support", exc_info=True
             )
