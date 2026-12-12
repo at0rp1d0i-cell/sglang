@@ -1169,21 +1169,7 @@ class DeepseekSparseAttnBackend(
                 "Disabling fused DSA top-k for IndexShare under PD disaggregation."
             )
         if self.dsa_shards_index_k:
-            max_rows = max(model_runner.max_running_requests, 1) * (
-                self.speculative_num_draft_tokens or 1
-            )
-            # the indexer returns only this rank's local KV slots, which top-k capture can't use
-            assert not get_exec().features.enable_return_indexer_topk
-            if not init_dcp_topk_merge(max_rows, self.dsa_index_topk):
-                init_dcp_candidate_all_gather(max_rows, self.dsa_index_topk)
-            # gfx950's DCP top-k takes the fused top-k's place
-            if envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get() or _IS_GFX95:
-                init_dcp_fused_topk(
-                    max_rows,
-                    self.dsa_index_topk,
-                    self.physical_page_size,
-                    self.max_kv_len,
-                )
+            self._init_dcp_sharded_topk(model_runner)
 
         if _is_xpu:
             self.device_capability = (0, 0)
@@ -1321,6 +1307,57 @@ class DeepseekSparseAttnBackend(
             )
         else:
             self.workspace_buffer = None
+
+    def _dcp_topk_max_rows(self, model_runner: ModelRunner) -> int:
+        max_reqs = max(model_runner.max_running_requests, 1)
+        spec = get_spec()
+        if not spec.speculative_adaptive:
+            return max_reqs * (self.speculative_num_draft_tokens or 1)
+
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            check_cuda_graph_backend,
+        )
+        from sglang.srt.speculative.adaptive_spec_params import _load_adaptive_config
+
+        # Process-level DCP top-k workspaces are initialized once on first
+        # backend creation and cannot be resized after CUDA graph capture.
+        # Bound by the worst reachable (bs, steps) eager tier plus any wider
+        # captured decode graph so large max_running_requests does not multiply
+        # with small-batch adaptive tiers.
+        _, bs_entries = _load_adaptive_config(spec.speculative_adaptive_config)
+        bs_list = sorted(bs_entries)
+        eager_tier_max = max(
+            min(
+                max_reqs,
+                bs_list[i + 1] - 1 if i + 1 < len(bs_list) else max_reqs,
+            )
+            * (max(bs_entries[b]["candidate_steps"]) + 1)
+            for i, b in enumerate(bs_list)
+            if i == 0 or b <= max_reqs
+        )
+        capture_max_rows = (
+            0
+            if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+            else model_runner.max_decode_logits_rows()
+        )
+        return max(eager_tier_max, capture_max_rows, 1)
+
+    def _init_dcp_sharded_topk(self, model_runner: ModelRunner) -> None:
+        max_rows = self._dcp_topk_max_rows(model_runner)
+        # the indexer returns only this rank's local KV slots, which top-k capture can't use
+        assert not get_exec().features.enable_return_indexer_topk
+        if not init_dcp_topk_merge(max_rows, self.dsa_index_topk):
+            init_dcp_candidate_all_gather(max_rows, self.dsa_index_topk)
+        # gfx950's DCP top-k takes the fused top-k's place
+        if envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get() or _IS_GFX95:
+            init_dcp_fused_topk(
+                max_rows,
+                self.dsa_index_topk,
+                self.physical_page_size,
+                self.max_kv_len,
+            )
 
     def _make_aiter_dsa_decode_metadata_buffer(
         self,
