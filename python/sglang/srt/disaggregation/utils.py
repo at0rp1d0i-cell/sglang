@@ -1422,6 +1422,11 @@ def draft_kv_ring_row_pairs(
     """The (prefill, decode) ring rows a DRAFT_RING transfer copies, from two
     position-matched ``transfer_rows``: a position goes only where both ranks
     own it (row 0 marks one a rank does not own under DCP)."""
+    if len(src_rows) != len(dst_rows):
+        raise ValueError(
+            "DRAFT_RING transfer_rows length mismatch: "
+            f"prefill={len(src_rows)}, decode={len(dst_rows)}"
+        )
     pairs = [(a, b) for a, b in zip(src_rows, dst_rows) if a and b]
     return [a for a, _ in pairs], [b for _, b in pairs]
 
@@ -2053,6 +2058,10 @@ def setup_state_kv_args(
     kv_args.state_layer_ids = []
     kv_args.state_conv_shard_groups = []
     kv_args.swa_kv_cache_layout = None
+    kv_args.draft_kv_ring_paged = False
+    kv_args.draft_kv_ring_rows_per_req = None
+    kv_args.draft_kv_ring_window_left = None
+    kv_args.corrector_ring_window = None
     owner_view = storage.view(storage.owner)
     # V4's KVCache is organized by compression-ratio buckets rather than by layer.
     kv_args.mla_compression_ratios = (
@@ -2094,6 +2103,7 @@ def setup_state_kv_args(
             owner_view.index_bytes_per_token - key_bytes,
         )
     if corrector_context is not None:
+        kv_args.corrector_ring_window = int(corrector_context.ring.rows_per_req)
         append_state_component(
             kv_args, StateType.CORRECTOR_RING, *corrector_context.buf_infos()
         )
@@ -2104,7 +2114,9 @@ def setup_state_kv_args(
         append_state_component(kv_args, StateType.CORRECTOR_RING, [], [], [])
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     if draft_kv_ring is not None:
-        kv_args.draft_kv_ring_paged = draft_kv_ring.paged
+        kv_args.draft_kv_ring_paged = bool(draft_kv_ring.paged)
+        kv_args.draft_kv_ring_rows_per_req = int(draft_kv_ring.rows_per_req)
+        kv_args.draft_kv_ring_window_left = int(draft_kv_ring.window_left)
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )
@@ -2204,6 +2216,58 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
         "algorithm": algorithm.name,
         "num_draft_entries": kv_args.num_draft_entries,
     }
+
+
+def get_spec_ring_layout(kv_args: KVArgs) -> Optional[Dict[str, Any]]:
+    """Active DFLASH draft / corrector ring layout for PD handshake, or None
+    when this rank owns no active ring (including draftless PP stages).
+
+    A paged (MHA) ring transfers its whole per-request block in ring order, so
+    both sides must share ``rows_per_req``. An unpaged (MLA) ring transfers
+    ``window_left + 1`` positions in position order, so ``rows_per_req`` may
+    differ across DCP sizes while ``window_left`` must match.
+    """
+    layout: Dict[str, Any] = {}
+    if bool(getattr(kv_args, "draft_kv_ring_paged", False)):
+        rows_per_req = getattr(kv_args, "draft_kv_ring_rows_per_req", None)
+        if rows_per_req is not None:
+            layout["draft_ring"] = {"paged": True, "rows_per_req": int(rows_per_req)}
+    else:
+        window_left = getattr(kv_args, "draft_kv_ring_window_left", None)
+        if window_left is not None:
+            layout["draft_ring"] = {"paged": False, "window_left": int(window_left)}
+    corrector_window = getattr(kv_args, "corrector_ring_window", None)
+    if corrector_window is not None:
+        layout["corrector_ring"] = {"window": int(corrector_window)}
+    return layout or None
+
+
+def check_spec_ring_layout(
+    prefill_layout: Optional[Dict[str, Any]],
+    decode_layout: Optional[Dict[str, Any]],
+) -> None:
+    """Refuse PD peers whose active draft/corrector ring layouts disagree.
+
+    A None layout (draftless PP stage, non-ring model, or older peer predating
+    ``spec_ring_layout``) skips the check; one-sided ring presence is enforced
+    by ``check_state_wire``.
+    """
+    if prefill_layout is None or decode_layout is None:
+        return
+    if prefill_layout == decode_layout:
+        return
+    mismatches = [
+        (key, prefill_layout.get(key), decode_layout.get(key))
+        for key in sorted(prefill_layout.keys() | decode_layout.keys())
+        if prefill_layout.get(key) != decode_layout.get(key)
+    ]
+    raise RuntimeError(
+        "Speculative ring layout mismatch between prefill and decode, as "
+        f"(ring, prefill, decode): {mismatches}. Both servers must use the "
+        "same ring mode (paged vs unpaged), with equal rows_per_req for paged "
+        "rings (align --speculative-num-draft-tokens, --page-size, and draft "
+        "sliding window) and equal window for unpaged/corrector rings."
+    )
 
 
 def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
